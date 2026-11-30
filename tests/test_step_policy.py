@@ -36,14 +36,15 @@ class Req:
 class Engine:
     """The parts of BaseScheduler / SpecScheduler that touch the phase of a request."""
 
-    def __init__(self, k, max_batch_size, step=True, seed=0):
-        self.k, self.max_batch_size, self.step = k, max_batch_size, step
+    def __init__(self, k, max_batch_size, step=True, seed=0, step_below=None):
+        self.k, self.max_batch_size, self.step, self.step_below = k, max_batch_size, step, step_below
         self.active, self.offloaded = [], []
         self.rng = random.Random(seed)
         self.forwards = self.iterations = self.mixed = 0
 
     def admit(self, request):
-        request.cur_spec_idx = request.initial_idx = 0 if self.step else self.rng.randint(0, self.k - 1)
+        spread = not self.step or self.step_below is not None   # "adaptive" spreads like greedy
+        request.cur_spec_idx = request.initial_idx = self.rng.randint(0, self.k - 1) if spread else 0
         self.active.append(request)
 
     def offload(self, request):  # the engine never offloads a STALL request
@@ -57,15 +58,18 @@ class Engine:
         if not really or len(self.active) + waiting >= self.max_batch_size:
             return
         request = really[-1]
-        if self.step and not sp.try_join(request, sp.target_phase(self.active)):
+        if self.step and self.aligned and not sp.try_join(request, sp.target_phase(self.active)):
             request.restore_wait = 0
         else:
             self.offloaded.remove(request)
             self.active.append(request)
 
+    aligned = True
+
     def iterate(self):
         if self.step:
-            sp.keep_in_step(self.active, self.offloaded, self.max_batch_size, self.k)
+            self.aligned = sp.should_align(self.active, self.offloaded, self.step_below)
+            sp.keep_in_step(self.active, self.offloaded, self.max_batch_size, self.k, align=self.aligned)
         assert len(self.active) <= self.max_batch_size
         executed = [r for r in self.active if r.status is not S.STALL]
         kinds = {r.status for r in executed}
@@ -174,3 +178,49 @@ def test_a_request_with_drafts_in_flight_is_never_given_a_new_index():
     r.cur_spec_idx, r.initial_idx, r.len_draft_probs = 0, 0, 0
     assert not sp.try_join(r, ("VERIFY", 6)) and not sp.try_join(r, ("STALL", 0))
     assert sp.try_join(r, ("DRAFT", 4)) and (r.cur_spec_idx, r.initial_idx) == (4, 4)
+
+
+def test_adaptive_mixes_while_large_and_aligns_once_the_batch_drains():
+    k = 6
+    e = Engine(k, 32, step_below=16)
+    reqs = [Req(i) for i in range(32)]
+    for r in reqs:
+        e.admit(r)
+        e.iterate()
+    e.forwards = e.iterations = e.mixed = 0
+    for _ in range(10 * (k + 2)):
+        e.iterate()
+        assert len(e.active) == 32 and not e.offloaded   # nothing waits while above the threshold
+    assert len(phases(e)) > 1 and e.forwards == e.iterations
+    drafted = sum(r.drafted for r in reqs)
+    for r in reqs[16:]:            # half the batch finishes
+        e.active.remove(r)
+    for _ in range(3 * (k + 2)):
+        e.iterate()
+    e.forwards = e.iterations = e.mixed = 0
+    for _ in range(10 * (k + 2)):
+        e.iterate()
+        assert len(phases(e)) == 1 and len(e.active) == 16 and not e.offloaded
+    assert e.mixed == 0 and e.forwards == e.iterations - 10
+    assert sum(r.drafted for r in reqs) > drafted
+
+
+def test_adaptive_releases_waiting_requests_when_the_batch_grows_again():
+    e = Engine(6, 32, step_below=4)
+    for i in range(4):
+        e.admit(Req(i))
+        e.iterate()
+    for _ in range(20):
+        e.iterate()
+    for i in range(4, 24):        # more requests arrive: above the threshold nothing may wait
+        e.admit(Req(i))
+        e.iterate()
+    e.iterate()
+    assert not any(sp.is_waiting(r) for r in e.offloaded) and len(e.active) == 24
+
+
+def test_should_align():
+    a = [Req(i) for i in range(10)]
+    w = Req(99); w.restore_wait = 0
+    assert sp.should_align(a, [], None)
+    assert sp.should_align(a, [], 10) and not sp.should_align(a, [w], 10) and not sp.should_align(a, [], 9)

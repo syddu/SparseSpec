@@ -1,4 +1,5 @@
 import array
+import os
 import logging
 import time
 from typing import Dict, List, Tuple
@@ -49,7 +50,14 @@ class BaseScheduler:
         self.async_on = kwargs["async_cpu"]
         self._args = kwargs
         # GRASS: batch_policy "step" keeps all speculation cycles in step (see step_policy.py)
-        self.step_policy = kwargs.get("batch_policy") == "step"
+        self.step_policy = kwargs.get("batch_policy") in ("step", "adaptive")
+        # "adaptive": in step only while at most GRASS_STEP_BELOW requests are active
+        self.step_below = (
+            int(os.environ.get("GRASS_STEP_BELOW", "16"))
+            if kwargs.get("batch_policy") == "adaptive"
+            else None
+        )
+        self.step_aligned = True  # whether the rules applied in the current iteration
         self.step_wait_iterations = 0  # request-iterations spent waiting for the common phase
 
         # construct sampler
@@ -198,11 +206,15 @@ class BaseScheduler:
 
         elif self.admit_policy == "offloading":
             if self.step_policy:
+                self.step_aligned = step_policy.should_align(
+                    self.active_requests, self.offload_requests, self.step_below
+                )
                 self.step_wait_iterations += step_policy.keep_in_step(
                     self.active_requests,
                     self.offload_requests,
                     self.max_batch_size,
                     self._args.get("spec_stride", 0),
+                    align=self.step_aligned,
                 )
             # Do not include chunk size here to leave headroom
             tokens_needed_sum = sum(
@@ -276,7 +288,7 @@ class BaseScheduler:
                     request = _offloaded[-1]
                     self.offloading_request = request.restore()
                     if self.offloading_request is None:
-                        if self.step_policy and not step_policy.try_join(
+                        if self.step_policy and self.step_aligned and not step_policy.try_join(
                             request, step_policy.target_phase(self.active_requests)
                         ):
                             request.restore_wait = 0  # rejoins in keep_in_step
