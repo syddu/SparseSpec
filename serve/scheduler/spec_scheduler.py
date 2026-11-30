@@ -1,4 +1,5 @@
 import array
+import os
 import logging
 import random
 from typing import List, Tuple, Type
@@ -11,6 +12,7 @@ from serve.model.model import KVPool, Transformer
 from serve.request.kv_cache_ptr.base import FullCachePtr
 from serve.request.request import Request
 from serve.sampling.rejection_sampler import RejectionSampler
+from serve.scheduler import draft_rule
 from serve.scheduler.scheduler import BaseScheduler
 from serve.utils import wandb_logger
 
@@ -43,6 +45,9 @@ class SpecScheduler(BaseScheduler):
         self.spec_cache_class = self.kv_pool.kv_cache_class
         self.spec_stride = kwargs["spec_stride"]
         self.spec_cache_args = kwargs
+
+        # GRASS: draft length by the number of running requests (draft_rule.py); None keeps spec_stride
+        self.grass_draft_rule = draft_rule.parse(os.environ.get("GRASS_DRAFT_BY_ACTIVE", ""), self.spec_stride)
 
         # init RejectionSampler
         assert self.spec_stride + 1 <= RejectionSampler.MAX_SPEC_LEN
@@ -95,6 +100,15 @@ class SpecScheduler(BaseScheduler):
             else:
                 raise ValueError(f"Unknown batch policy: {self._args['batch_policy']}")
             request.initial_idx = request.cur_spec_idx
+
+    def _grass_shorten_cycle(self, request: Request) -> None:
+        """GRASS: start the next cycle with fewer drafts when few requests run. The engine already runs
+        cycles shorter than ``spec_stride`` by starting them at a later index (it is how ``greedy``
+        spreads new requests over the phases); this sets that index for every new cycle."""
+        if self.grass_draft_rule is None:
+            return
+        k = draft_rule.draft_length(self.grass_draft_rule, len(self.active_requests), self.spec_stride)
+        request.cur_spec_idx = request.initial_idx = self.spec_stride - k
 
     def is_request_complete(self, request: Request, check_idx=-1) -> bool:
         # sanity-check
@@ -590,10 +604,12 @@ class SpecScheduler(BaseScheduler):
                     # directly verify as synchronous CPU
                     request.len_draft_probs = 0  # update the length
                     request.status = Request.ReqExecType.DRAFT
+                    self._grass_shorten_cycle(request)
             elif request.status == Request.ReqExecType.STALL:
                 assert self.async_on == True
                 request.len_draft_probs = 0  # update the length
                 request.status = Request.ReqExecType.DRAFT
+                self._grass_shorten_cycle(request)
             else:
                 raise ValueError(f"Unknown request status: {request.status}")
         assert output_token_ids_host is None or cnt_verify_idx == len(
