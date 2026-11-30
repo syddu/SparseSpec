@@ -628,7 +628,7 @@ if __name__ == "__main__":
         "--batch_policy",
         type=str,
         default="random",
-        choices=["naive", "random", "greedy", "step"],
+        choices=["naive", "random", "greedy", "step", "adaptive"],
     )
     argparser.add_argument(
         "--chunk_size", type=int, default=16 * 1024, help="chunked prefill"

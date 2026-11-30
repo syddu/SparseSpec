@@ -23,6 +23,13 @@ A request that waits has all its KV on the GPU. It is kept in the scheduler's ``
 list, marked by ``restore_wait`` (iterations waited so far), so every invariant the scheduler has on
 its request lists holds unchanged. After two cycles it rejoins in any case.
 
+``batch_policy="adaptive"`` applies these rules only while at most ``step_below`` requests are
+active (environment ``GRASS_STEP_BELOW``, default 16). Above that, new requests are spread over the
+phases as under ``greedy`` and nothing waits. Measured on the L40S at draft length 6 with long
+contexts, a batch in step is faster than mixed phases at 8 and 16 requests and slower at 32 and 128
+(results ``l40s-step32``, ``l40s-step75``), so the batch mixes while it is large and is brought in
+step as it drains.
+
 This module has no imports, so its logic can be tested without the engine's dependencies.
 """
 
@@ -66,12 +73,21 @@ def is_waiting(request):
     return getattr(request, "restore_wait", None) is not None
 
 
-def keep_in_step(active_requests, offload_requests, max_batch_size, spec_stride):
+def should_align(active_requests, offload_requests, step_below):
+    """Whether the rules apply in this iteration: always for ``step_below=None`` ("step"), else
+    while the active requests and those waiting for the common phase number at most ``step_below``."""
+    if step_below is None:
+        return True
+    return len(active_requests) + sum(1 for r in offload_requests if is_waiting(r)) <= step_below
+
+
+def keep_in_step(active_requests, offload_requests, max_batch_size, spec_stride, align=True):
     """Apply the rules at the start of an iteration. Both lists are changed in place.
 
-    Returns the number of requests that wait after the call.
+    With ``align=False`` no request is set aside and every waiting request rejoins as soon as the
+    batch has room. Returns the number of requests that wait after the call.
     """
-    target = target_phase(active_requests)
+    target = target_phase(active_requests) if align else None
     if target is not None:
         for request in list(active_requests):
             if phase(request) is None or try_join(request, target):

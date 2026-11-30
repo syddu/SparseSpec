@@ -65,7 +65,9 @@ class SpecScheduler(BaseScheduler):
             assert request.initial_idx is None
             if self._args["batch_policy"] == "random":
                 request.cur_spec_idx = random.randint(0, self.spec_stride - 1)
-            elif self._args["batch_policy"] == "greedy":
+            elif self._args["batch_policy"] in ("greedy", "adaptive"):
+                # "adaptive" spreads new requests as greedy does; step_policy aligns them once the
+                # batch is small
                 _bucket_hist = np.zeros(self.spec_stride + 1, dtype=np.int32)
                 for _req in self.active_requests:
                     if _req.status is not Request.ReqExecType.NORMAL:
