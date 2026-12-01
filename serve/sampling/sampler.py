@@ -21,6 +21,7 @@
 
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -138,6 +139,13 @@ class Sampler(nn.Module):
         self.topk_topp_sampler = TopKTopPSampler()
         # NOTE: `tp_ranks` is used to do fused sampling w/ TP lm-head
         self.tp_ranks = tp_ranks
+        # GRASS (check runs only, GRASS_TOKEN_MARGIN=1): with greedy sampling, keep for every row the
+        # highest logit, its lead over the second highest, and the two token ids. An output check
+        # uses them to tell a rounding tie from a wrong token.
+        self.grass_token_margin = (
+            os.environ.get("GRASS_TOKEN_MARGIN", "") == "1" and tp_ranks == 1
+        )
+        self.grass_last_margin = None
 
     def forward(
         self,
@@ -152,6 +160,13 @@ class Sampler(nn.Module):
         # we pass vllm implementation of sample w/ customized TP strided kernels
         if sampling_metadata.is_greedy_sampling:
             greedy_sampled = triton_strided_argmax(logits, self.tp_ranks).long()
+            if self.grass_token_margin:
+                _top2 = torch.topk(logits[:clip_length].float(), 2, dim=-1)
+                self.grass_last_margin = (
+                    _top2.values[:, 0],
+                    _top2.values[:, 0] - _top2.values[:, 1],
+                    _top2.indices.to(torch.int32),
+                )
             probs = torch.zeros_like(logits, dtype=torch.float32)
             probs.scatter_(dim=-1, index=greedy_sampled.unsqueeze(-1), value=1.0)
             return greedy_sampled[:clip_length], probs[:clip_length]

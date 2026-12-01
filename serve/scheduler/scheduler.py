@@ -538,6 +538,10 @@ class BaseScheduler:
         Called right after forward pass, before `update_requests`
         """
         gen_token_ids_cpu = gen_token_ids_gpu.cpu().numpy()
+        # GRASS (check runs only): logit lead of each generated token, from the same forward pass
+        _margin = getattr(self, "_grass_margin_prev", None)
+        if _margin is not None:
+            _top_cpu, _lead_cpu, _top2_cpu = (x.cpu().numpy() for x in _margin)
 
         for idx, request in enumerate(self.active_requests + self.offload_requests):
             # if has attribute token_indptr, its token_ids and metadata needs to be updated
@@ -559,6 +563,17 @@ class BaseScheduler:
 
                 assert request.token_ids[-1] == -233, "dummy token_id should be set"
                 request.token_ids[-1] = gen_token_ids_cpu[end_idx - 1]
+                if _margin is not None:
+                    # (index of the token in the output, highest logit, lead, the two token ids)
+                    request.grass_margin.append(
+                        (
+                            len(request.token_ids) - 1 - request.len_input,
+                            float(_top_cpu[end_idx - 1]),
+                            float(_lead_cpu[end_idx - 1]),
+                            int(_top2_cpu[end_idx - 1, 0]),
+                            int(_top2_cpu[end_idx - 1, 1]),
+                        )
+                    )
 
     def run(self, pending_requests: List[Request]) -> List[Request]:
         from tqdm import tqdm
@@ -581,6 +596,8 @@ class BaseScheduler:
         output_snapshot_barrier = None
         pbar = tqdm(total=total_requests, desc="Specgen inference")
         self.grass_iter = 0  # GRASS: iteration index for the per-request record
+        self._grass_margin_prev = None  # GRASS: token margins of the previous forward pass
+        gen_token_margin = None
         while pending_requests or self.active_requests or self.offload_requests:
             # Admit new requests
             if iter_log is not None:
@@ -675,6 +692,7 @@ class BaseScheduler:
                     )
                     # unbind graph output to avoid race condition
                     del gen_padded_token_logits_tensor
+                    gen_token_margin = getattr(self.sampler, "grass_last_margin", None)
 
                     gen_token_ids_tensor = gen_token_ids_tensor.to(torch.int32)
                     # NOTE (Yilong): snapshot to avoid race condition
@@ -728,6 +746,7 @@ class BaseScheduler:
 
             last_gen_token_ids_tensor = gen_token_ids_tensor
             last_gen_token_probs_tensor = gen_token_probs_tensor
+            self._grass_margin_prev = gen_token_margin
             last_gen_input_metadata = input_metadata
             output_snapshot_barrier = torch.cuda.current_stream().record_event()
             self.model.kv_cache.step()  # flip phase

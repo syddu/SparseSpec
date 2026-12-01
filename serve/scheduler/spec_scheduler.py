@@ -48,6 +48,8 @@ class SpecScheduler(BaseScheduler):
 
         # GRASS: draft length by the number of running requests (draft_rule.py); None keeps spec_stride
         self.grass_draft_rule = draft_rule.parse(os.environ.get("GRASS_DRAFT_BY_ACTIVE", ""), self.spec_stride)
+        # GRASS (check runs only): keep the draft and the verified tokens of every round
+        self.grass_verify_log = os.environ.get("GRASS_TOKEN_MARGIN", "") == "1"
         # GRASS: adaptive draft length per request and round, with direct decoding as an option
         # (adaptive_draft.py); None keeps spec_stride
         self.grass_adaptive = adaptive_draft.from_env(
@@ -348,6 +350,15 @@ class SpecScheduler(BaseScheduler):
         assert accepted_tokens > 0  # at least one bonus token
         assert num_retracted_kv_cache_tokens >= 0
 
+        if self.grass_verify_log:
+            request.grass_verify_log.append(
+                (
+                    getattr(self, "grass_iter", -1),
+                    len(request.token_ids) - spec_tokens_count - request.len_input,
+                    [int(t) for t in request.token_ids[-spec_tokens_count:]],
+                    [int(t) for t in output_token_ids],
+                )
+            )
         # maintain token-ids
         del request.token_ids[-spec_tokens_count:]
         request.token_ids.extend(output_token_ids)

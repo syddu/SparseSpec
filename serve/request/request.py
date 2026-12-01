@@ -51,6 +51,8 @@ class Request:
         self.grass_acc = 0.0
         self.grass_rej = 0.0
         self.grass_plain_steps = 0
+        self.grass_margin = []  # GRASS_TOKEN_MARGIN=1: (output index, top logit, lead, id, id)
+        self.grass_verify_log = []  # GRASS_TOKEN_MARGIN=1: (iteration, output index, draft ids, verified ids)
 
     def attach_kv_pool(self, kv_pool: KVPool):
         """
