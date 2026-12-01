@@ -46,6 +46,11 @@ class Request:
         self.grass_accepted = array.array("B")
         self.grass_verify_iter = array.array("i")
         self.grass_done_iter: Optional[int] = None
+        # GRASS adaptive draft length (scheduler/adaptive_draft.py): this request's decayed counts of
+        # accepted draft tokens and of rounds that ended with a rejection, and its direct-decoding steps
+        self.grass_acc = 0.0
+        self.grass_rej = 0.0
+        self.grass_plain_steps = 0
 
     def attach_kv_pool(self, kv_pool: KVPool):
         """

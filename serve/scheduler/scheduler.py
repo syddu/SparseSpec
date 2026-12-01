@@ -765,6 +765,14 @@ class BaseScheduler:
                 iter_log.commit()
 
         pbar.close()
+        _adaptive = getattr(self, "grass_adaptive", None)
+        if _adaptive is not None:
+            # GRASS: what the adaptive draft length chose (index = draft length, 0 = direct step)
+            logger.info(
+                f"GRASS adaptive draft length: chosen {_adaptive.chosen}, rounds accepted/rejected "
+                f"{_adaptive.run_accepted}/{_adaptive.run_rejected}"
+            )
+            print(f"== adaptive draft length: rounds per draft length (index 0 = direct steps) {_adaptive.chosen}", flush=True)
         if iter_log is not None:
             # A failure to write the log must not lose the run itself; the caller checks the file.
             try:

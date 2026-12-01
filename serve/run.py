@@ -35,6 +35,7 @@ def _grass_spec_record(req) -> dict:
         "spec_accepted": list(getattr(req, "grass_accepted", [])),
         "spec_verify_iter": list(getattr(req, "grass_verify_iter", [])),
         "done_iter": getattr(req, "grass_done_iter", None),
+        "plain_steps": getattr(req, "grass_plain_steps", 0),
     }
 
 

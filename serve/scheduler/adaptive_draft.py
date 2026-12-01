@@ -1,0 +1,160 @@
+"""GRASS: adaptive draft length, one draft length per request and round (``GRASS_ADAPTIVE_DRAFT``).
+
+A round of a request is k draft steps, one verification and one waiting step. At the start of each
+round the controller picks the k with the lowest expected GPU time per generated token:
+
+    time(k)   = fixed / n * passes(k) + k * draft_step(ctx) + verification(ctx)
+    tokens(k) = 1 + a + a^2 + ... + a^k
+    k         = argmin time(k) / tokens(k)
+
+* ``fixed`` is the part of a forward pass that does not depend on the requests in it. All ``n``
+  running requests share a pass, so one request is charged ``fixed / n`` of each pass it takes part in.
+  ``passes(k)`` is k + 2 (k drafts, verification, waiting step); a request alone on the GPU waits
+  without a forward pass, so k + 1.
+* ``draft_step`` and ``verification`` grow with the context ``ctx`` of the request (the draft reads a
+  sparse part of it, the verification all of it).
+* ``a`` is the chance that one drafted token is accepted. It is estimated per request from that
+  request's own rounds, where older rounds count less (half-life ``half_life`` rounds):
+
+      accepted <- decay * accepted + (drafted tokens accepted in the round)
+      rejected <- decay * rejected + (1 if the round ended with a rejection else 0)
+      a         = (accepted + weight * average) / (accepted + rejected + weight)
+
+  ``average`` is the same ratio over all rounds finished so far on this GPU in this run, without
+  decay. It stands in for ``weight`` guesses of a request that has no history yet.
+* k = 0 means direct decoding for one step: one token, one pass, full attention, no draft. It is a
+  candidate only with ``+plain`` in the setting. A direct step tells nothing about acceptance, so the
+  estimate of the request stays as it is.
+
+Nothing is supplied from outside the run except the cost of the engine's own steps
+(``GRASS_ADAPTIVE_COST``, a file fitted from the timings of an earlier run on the same GPU). While
+there is no cost file, or no round has finished on this GPU yet, every round drafts ``default_k``
+tokens, which is what the engine does without this module.
+
+Only ``json``, ``math`` and ``os`` are imported, so the controller is tested without the engine.
+"""
+
+import json
+import math
+import os
+
+
+class Controller:
+    def __init__(self, spec_stride, k_min=2, k_max=None, plain=False, half_life=32.0, weight=32.0,
+                 default_k=6, cost=None, min_budget=128, budget_ratio=0.05, force=None):
+        k_max = spec_stride if k_max is None else k_max
+        if not 1 <= k_min <= k_max <= spec_stride:
+            raise ValueError(f"adaptive draft length: need 1 <= {k_min} <= {k_max} <= spec_stride ({spec_stride})")
+        self.spec_stride = spec_stride
+        self.k_min, self.k_max, self.plain = int(k_min), int(k_max), bool(plain)
+        self.decay = 0.5 ** (1.0 / half_life)
+        self.weight = float(weight)
+        self.default_k = min(max(int(default_k), self.k_min), self.k_max)
+        self.min_budget, self.budget_ratio = float(min_budget), float(budget_ratio)
+        self.cost = None
+        if cost is not None:
+            c, p = cost["coef"], cost.get("plain")
+            self.fixed = float(c["forwards"])
+            self.d0, self.d1 = float(c["n_draft"]), float(c["kv_draft"])
+            self.v0, self.v1 = float(c["n_verify"]), float(c["kv_verify"])
+            # Without a measured direct step its cost is taken as that of a verification, which is the
+            # same kind of pass with more query tokens: an upper bound, so direct decoding is chosen
+            # less often than it could be, never more.
+            self.p0, self.p1 = (float(p["n_normal"]), float(p["kv_normal"])) if p else (self.v0, self.v1)
+            self.cost = cost
+        # test only: a fixed list of choices, taken in turn by each request ("0,6,0,3")
+        self.force = list(force) if force else None
+        # all rounds of this run on this GPU
+        self.run_accepted = 0
+        self.run_rejected = 0
+        # what was chosen, for the run's summary: index k (0 = direct step)
+        self.chosen = [0] * (spec_stride + 1)
+
+    def observe(self, request, drafted, accepted):
+        """A verified round of ``request``: ``accepted`` of ``drafted`` draft tokens were kept."""
+        rejected = 1 if accepted < drafted else 0
+        request.grass_acc = self.decay * request.grass_acc + accepted
+        request.grass_rej = self.decay * request.grass_rej + rejected
+        self.run_accepted += accepted
+        self.run_rejected += rejected
+
+    def acceptance(self, request):
+        """The estimate ``a`` of ``request``, or None while no round has finished on this GPU."""
+        seen = self.run_accepted + self.run_rejected
+        if seen <= 0:
+            return None
+        average = self.run_accepted / seen
+        return (request.grass_acc + self.weight * average) / (request.grass_acc + request.grass_rej + self.weight)
+
+    def choose(self, request, n_active, ctx):
+        """Draft length of the round ``request`` is about to start; 0 = one step of direct decoding."""
+        k = self._choose(request, n_active, ctx)
+        self.chosen[k] += 1
+        return k
+
+    def _choose(self, request, n_active, ctx):
+        if self.force is not None:
+            i = request.grass_force_pos = getattr(request, "grass_force_pos", -1) + 1
+            return self.force[(i + getattr(request, "request_id", 0)) % len(self.force)]
+        a = self.acceptance(request) if self.cost is not None else None
+        if a is None:
+            return self.default_k
+        alone = n_active <= 1
+        share = self.fixed / max(n_active, 1)
+        draft_step = self.d0 + self.d1 * max(self.min_budget, self.budget_ratio * ctx)
+        verification = self.v0 + self.v1 * ctx
+        best_k, best = -1, math.inf
+        if self.plain:
+            best_k, best = 0, share + self.p0 + self.p1 * ctx
+        tokens, p = 1.0, 1.0
+        for k in range(1, self.k_max + 1):
+            p *= a
+            tokens += p
+            if k < self.k_min:
+                continue
+            t = (share * (k + 1 if alone else k + 2) + k * draft_step + verification) / tokens
+            if t < best:
+                best_k, best = k, t
+        return best_k
+
+
+def parse(text, spec_stride):
+    """``"2-8"`` or ``"2-8+plain"``, optionally followed by ``,name=value`` settings (half_life, weight,
+    default_k, force=0/6/0/3). Returns keyword arguments for ``Controller``, or None for an empty text."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    parts = [x.strip() for x in text.split(",")]
+    rng, plain = parts[0], False
+    if rng.endswith("+plain"):
+        rng, plain = rng[: -len("+plain")], True
+    lo, hi = (int(x) for x in rng.split("-"))
+    out = dict(k_min=lo, k_max=hi, plain=plain)
+    for part in parts[1:]:
+        name, value = part.split("=")
+        if name in ("half_life", "weight"):
+            out[name] = float(value)
+        elif name == "default_k":
+            out[name] = int(value)
+        elif name == "force":
+            out[name] = [int(x) for x in value.split("/")]
+            if any(k != 0 and not lo <= k <= hi for k in out[name]) or (0 in out[name] and not plain):
+                raise ValueError(f"GRASS_ADAPTIVE_DRAFT force={value}: choices must be within {rng}{'+plain' if plain else ''}")
+        else:
+            raise ValueError(f"GRASS_ADAPTIVE_DRAFT: unknown setting {name!r}")
+    if not 1 <= lo <= hi <= spec_stride:
+        raise ValueError(f"GRASS_ADAPTIVE_DRAFT {text!r}: need 1 <= min <= max <= spec_stride ({spec_stride})")
+    return out
+
+
+def from_env(spec_stride, min_budget=128, budget_ratio=0.05, environ=None):
+    """The controller named by ``GRASS_ADAPTIVE_DRAFT`` (and ``GRASS_ADAPTIVE_COST``), or None."""
+    environ = os.environ if environ is None else environ
+    kwargs = parse(environ.get("GRASS_ADAPTIVE_DRAFT", ""), spec_stride)
+    if kwargs is None:
+        return None
+    cost, path = None, environ.get("GRASS_ADAPTIVE_COST", "").strip()
+    if path:
+        with open(path) as f:
+            cost = json.load(f)
+    return Controller(spec_stride, cost=cost, min_budget=min_budget, budget_ratio=budget_ratio, **kwargs)
