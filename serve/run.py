@@ -267,6 +267,11 @@ def run_inference(
     # assume model weights are evenly sharded
     available_kv_mem = gpu_size_per_rank * tp_ranks - model_size
     num_pages_per_rank = int(available_kv_mem / kv_token_sz / page_size)
+    # GRASS (check runs only): a smaller KV pool than the GPU allows, so that a small test already
+    # has to pause requests (offload their KV to the host and restore it)
+    _grass_pool = os.environ.get("GRASS_KV_POOL_TOKENS", "").strip()
+    if _grass_pool:
+        num_pages_per_rank = min(num_pages_per_rank, max(1, int(_grass_pool) // page_size))
     logging.info(
         f"GPU Size: {gpu_size_per_rank / (1024**3):.2f} GB, Model Size: {model_size / (1024**3):.2f} GB, "
         f"Available KV Memory: {available_kv_mem / (1024**3):.2f} GB, "
