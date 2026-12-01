@@ -34,8 +34,9 @@ tokens, which is what the engine does without this module.
 A cost file with a ``model`` entry gives the step costs in three terms that every kind of step
 shares: per query token, per KV token read, and per KV token read times query tokens. The
 verification of k drafts has k + 1 query tokens over the whole context, a direct step one. While
-no earlier run contained direct steps (``plain_measured`` false) the direct step is costed like the
-read of a verification, which keeps the engine drafting.
+no earlier run contained direct steps (``plain_measured`` false) the read of the context costs the
+same in every verification and in a direct step, namely what it costs in a verification of
+``default_k`` drafts: that is what a run of plain S3R measures, and it keeps the engine drafting.
 
 Learning the cost of a direct step. The timings of a run that only drafts do not tell what a direct
 step costs. So while that cost is not measured and direct decoding is allowed (``+plain``), the
@@ -154,7 +155,13 @@ class Controller:
             cq, ckv, cqkv = self.model
             sparse = min(ctx, max(self.min_budget, self.budget_ratio * ctx))
             draft_step = cq + (ckv + cqkv) * sparse
-            plain_step = cq + (ckv + (1 if self.plain_measured else self.default_k + 1) * cqkv) * ctx
+            # Timings of rounds that all draft default_k tokens give the cost of reading the
+            # context in such a verification, but not how it splits into the part per KV token
+            # and the part per KV token and query token. Until a run with direct steps has
+            # settled that (plain_measured), every full read of the context is costed like that
+            # verification: the same for every draft length, and an upper bound for a direct step.
+            full_read = None if self.plain_measured else ckv + (self.default_k + 1) * cqkv
+            plain_step = cq + (ckv + cqkv if full_read is None else full_read) * ctx
         else:
             cq = cqkv = 0.0
             draft_step = self.d0 + self.d1 * max(self.min_budget, self.budget_ratio * ctx)
@@ -169,7 +176,7 @@ class Controller:
             if k < self.k_min:
                 continue
             if self.model is not None:
-                verification = (k + 1) * cq + (ckv + (k + 1) * cqkv) * ctx
+                verification = (k + 1) * cq + (ckv + (k + 1) * cqkv if full_read is None else full_read) * ctx
             else:
                 verification = self.v0 + self.v1 * ctx
             t = (share * (k + 1 if alone else k + 2) + k * draft_step + verification) / tokens

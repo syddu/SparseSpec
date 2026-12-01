@@ -160,7 +160,10 @@ def reference_model(c, plain, k_min, k_max, a, n, ctx, default_k=6, min_budget=1
         options[0] = share + (step(1, ctx) if c["plain_measured"] else m["q"] + ctx * (m["kv"] + (default_k + 1) * m["qkv"]))
     for k in range(k_min, k_max + 1):
         passes = k + 1 if n == 1 else k + 2
-        time = share * passes + k * step(1, min(ctx, max(min_budget, ratio * ctx))) + step(k + 1, ctx)
+        # while the direct step is not measured, every verification reads the context at the cost
+        # measured for default_k drafts
+        verification = step(k + 1, ctx) if c["plain_measured"] else (k + 1) * m["q"] + ctx * (m["kv"] + (default_k + 1) * m["qkv"])
+        time = share * passes + k * step(1, min(ctx, max(min_budget, ratio * ctx))) + verification
         options[k] = time / sum(a ** j for j in range(k + 1))
     return min(options, key=lambda k: (options[k], k))
 
@@ -289,3 +292,22 @@ def test_after_the_measuring_steps_the_choice_is_the_one_by_cost():
 def test_parse_explore_settings():
     assert ad.parse("2-8+plain,explore_rate=0.25,explore_target=1000", 8) == dict(
         k_min=2, k_max=8, plain=True, explore_rate=0.25, explore_target=1000)
+
+
+def test_unmeasured_costs_do_not_depend_on_how_the_read_cost_is_split():
+    # A run of plain S3R fixes kv + 7 * qkv but not kv and qkv. Three fits that agree on the sum must
+    # give the same choices while the direct step is not measured.
+    rnd = random.Random(11)
+    fits = [dict(model=dict(MODEL["model"], kv=kv, qkv=(2.55e-7 - kv) / 7), plain_measured=False)
+            for kv in (0.0, 1.5e-7, 2.55e-7)]
+    for _ in range(300):
+        acc, rej = rnd.uniform(0, 400), rnd.uniform(0.01, 40)
+        n, ctx = rnd.choice([1, 2, 8, 64, 128]), rnd.choice([600, 2000, 5000, 8000])
+        picks = set()
+        for cost in fits:
+            c = ad.Controller(8, plain=False, cost=cost, min_budget=0, budget_ratio=0.0)   # no sparse read: only the full reads differ
+            r = Req()
+            r.grass_acc, r.grass_rej = acc, rej
+            c.run_accepted, c.run_rejected = 10 * acc, 10 * rej
+            picks.add(c.choose(r, n, ctx))
+        assert len(picks) == 1
