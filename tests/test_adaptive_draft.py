@@ -142,3 +142,61 @@ def test_from_env(tmp_path):
     c = ad.from_env(8, min_budget=192, environ={"GRASS_ADAPTIVE_DRAFT": "2-8+plain", "GRASS_ADAPTIVE_COST": str(path)})
     assert c.plain and c.k_min == 2 and c.k_max == 8 and c.fixed == COST["coef"]["forwards"] and c.min_budget == 192
     assert ad.from_env(8, environ={"GRASS_ADAPTIVE_DRAFT": "2-8"}).cost is None
+
+
+MODEL = {  # the shared-term costs (fit_live_cost.py), seconds; an L40S fit of the GRASS project
+    "model": {"forwards": 6.0e-3, "q": 2.7e-5, "kv": 1.5e-7, "qkv": 1.5e-8},
+    "plain_measured": True,
+}
+
+
+def reference_model(c, plain, k_min, k_max, a, n, ctx, default_k=6, min_budget=192, ratio=0.05):
+    """The rule with shared-term costs, written out directly."""
+    m = c["model"]
+    share = m["forwards"] / n
+    step = lambda q, kv: q * m["q"] + kv * (m["kv"] + q * m["qkv"])
+    options = {}
+    if plain:
+        options[0] = share + (step(1, ctx) if c["plain_measured"] else m["q"] + ctx * (m["kv"] + (default_k + 1) * m["qkv"]))
+    for k in range(k_min, k_max + 1):
+        passes = k + 1 if n == 1 else k + 2
+        time = share * passes + k * step(1, min(ctx, max(min_budget, ratio * ctx))) + step(k + 1, ctx)
+        options[k] = time / sum(a ** j for j in range(k + 1))
+    return min(options, key=lambda k: (options[k], k))
+
+
+def test_shared_term_costs_match_the_rule_written_out():
+    rnd = random.Random(7)
+    for measured in (True, False):
+        cost = dict(MODEL, plain_measured=measured)
+        chosen = set()
+        for _ in range(4000):
+            plain = rnd.random() < 0.7
+            c = ad.Controller(8, k_min=2, plain=plain, cost=cost, min_budget=192, budget_ratio=0.05)
+            r = Req()
+            acc, rej = rnd.uniform(0, 400), rnd.uniform(0.01, 40)
+            r.grass_acc, r.grass_rej = acc, rej
+            c.run_accepted, c.run_rejected = 10 * acc, 10 * rej
+            a = c.acceptance(r)
+            n, ctx = rnd.choice([1, 2, 3, 4, 6, 8, 16, 64, 128]), rnd.choice([50, 150, 600, 2000, 5000, 8000])
+            k = c.choose(r, n, ctx)
+            assert k == reference_model(cost, plain, 2, 8, a, n, ctx)
+            chosen.add(k)
+        assert len(chosen) >= 4
+
+
+def test_unmeasured_direct_step_is_never_cheaper_than_a_measured_one():
+    r = Req()
+    r.grass_acc, r.grass_rej = 93.0, 7.0
+    for n in (1, 2, 4, 8, 32):
+        for ctx in (200, 2000, 8000):
+            picks = []
+            for measured in (True, False):
+                c = ad.Controller(8, plain=True, cost=dict(MODEL, plain_measured=measured))
+                c.run_accepted, c.run_rejected = 930.0, 70.0
+                picks.append(c.choose(r, n, ctx))
+            assert not (picks[1] == 0 and picks[0] != 0)
+    # alone on the GPU with a long context, a measured direct step wins
+    c = ad.Controller(8, plain=True, cost=MODEL)
+    c.run_accepted, c.run_rejected = 930.0, 70.0
+    assert c.choose(r, 1, 4000) == 0

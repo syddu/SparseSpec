@@ -31,6 +31,12 @@ Nothing is supplied from outside the run except the cost of the engine's own ste
 there is no cost file, or no round has finished on this GPU yet, every round drafts ``default_k``
 tokens, which is what the engine does without this module.
 
+A cost file with a ``model`` entry gives the step costs in three terms that every kind of step
+shares: per query token, per KV token read, and per KV token read times query tokens. The
+verification of k drafts has k + 1 query tokens over the whole context, a direct step one. While
+no earlier run contained direct steps (``plain_measured`` false) the direct step is costed like the
+read of a verification, which keeps the engine drafting.
+
 Only ``json``, ``math`` and ``os`` are imported, so the controller is tested without the engine.
 """
 
@@ -52,7 +58,19 @@ class Controller:
         self.default_k = min(max(int(default_k), self.k_min), self.k_max)
         self.min_budget, self.budget_ratio = float(min_budget), float(budget_ratio)
         self.cost = None
-        if cost is not None:
+        self.model = None
+        if cost is not None and cost.get("model"):
+            # Costs in terms shared by every kind of step (fit_live_cost.py): a step of one request
+            # with q query tokens that reads kv KV tokens costs  q * c_q + kv * (c_kv + q * c_qkv).
+            m = cost["model"]
+            self.fixed = float(m["forwards"])
+            self.model = (float(m["q"]), float(m["kv"]), float(m["qkv"]))
+            # False while no run with direct steps has been timed: the direct step is then costed
+            # like the read of a verification of default_k drafts (an upper bound), so the engine
+            # stays with drafting, as S3R does, until the direct step has been measured.
+            self.plain_measured = bool(cost.get("plain_measured", False))
+            self.cost = cost
+        elif cost is not None:
             c, p = cost["coef"], cost.get("plain")
             self.fixed = float(c["forwards"])
             self.d0, self.d1 = float(c["n_draft"]), float(c["kv_draft"])
@@ -101,17 +119,28 @@ class Controller:
             return self.default_k
         alone = n_active <= 1
         share = self.fixed / max(n_active, 1)
-        draft_step = self.d0 + self.d1 * max(self.min_budget, self.budget_ratio * ctx)
-        verification = self.v0 + self.v1 * ctx
+        if self.model is not None:
+            cq, ckv, cqkv = self.model
+            sparse = min(ctx, max(self.min_budget, self.budget_ratio * ctx))
+            draft_step = cq + (ckv + cqkv) * sparse
+            plain_step = cq + (ckv + (1 if self.plain_measured else self.default_k + 1) * cqkv) * ctx
+        else:
+            cq = cqkv = 0.0
+            draft_step = self.d0 + self.d1 * max(self.min_budget, self.budget_ratio * ctx)
+            plain_step = self.p0 + self.p1 * ctx
         best_k, best = -1, math.inf
         if self.plain:
-            best_k, best = 0, share + self.p0 + self.p1 * ctx
+            best_k, best = 0, share + plain_step
         tokens, p = 1.0, 1.0
         for k in range(1, self.k_max + 1):
             p *= a
             tokens += p
             if k < self.k_min:
                 continue
+            if self.model is not None:
+                verification = (k + 1) * cq + (ckv + (k + 1) * cqkv) * ctx
+            else:
+                verification = self.v0 + self.v1 * ctx
             t = (share * (k + 1 if alone else k + 2) + k * draft_step + verification) / tokens
             if t < best:
                 best_k, best = k, t
