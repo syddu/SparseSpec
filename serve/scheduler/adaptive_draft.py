@@ -37,6 +37,14 @@ verification of k drafts has k + 1 query tokens over the whole context, a direct
 no earlier run contained direct steps (``plain_measured`` false) the direct step is costed like the
 read of a verification, which keeps the engine drafting.
 
+Learning the cost of a direct step. The timings of a run that only drafts do not tell what a direct
+step costs. So while that cost is not measured and direct decoding is allowed (``+plain``), the
+controller takes direct steps on purpose: about ``explore_rate`` of them per forward pass on this
+GPU (0.5), spread over whichever requests reach a round boundary, until ``explore_target`` direct
+steps (4,000) were taken since the last cost fit. The fit after the run (fit_live_cost.py) then
+contains them, and the next run uses the measured cost and takes no more such steps. 4,000 steps
+are under 1% of the tokens of a rollout share.
+
 Only ``json``, ``math`` and ``os`` are imported, so the controller is tested without the engine.
 """
 
@@ -47,7 +55,8 @@ import os
 
 class Controller:
     def __init__(self, spec_stride, k_min=2, k_max=None, plain=False, half_life=32.0, weight=32.0,
-                 default_k=6, cost=None, min_budget=128, budget_ratio=0.05, force=None):
+                 default_k=6, cost=None, min_budget=128, budget_ratio=0.05, force=None,
+                 explore_rate=0.5, explore_target=4000):
         k_max = spec_stride if k_max is None else k_max
         if not 1 <= k_min <= k_max <= spec_stride:
             raise ValueError(f"adaptive draft length: need 1 <= {k_min} <= {k_max} <= spec_stride ({spec_stride})")
@@ -80,6 +89,16 @@ class Controller:
             # less often than it could be, never more.
             self.p0, self.p1 = (float(p["n_normal"]), float(p["kv_normal"])) if p else (self.v0, self.v1)
             self.cost = cost
+        # Direct steps taken on purpose while their cost is not measured (see the module text):
+        # explore_rate per forward pass, until explore_target were taken, counting those the cost
+        # file already saw (its "check": "direct_steps").
+        self.explore_rate, self.explore_target = float(explore_rate), int(explore_target)
+        known = int(((cost or {}).get("check") or {}).get("direct_steps", 0))
+        self.explore_left = 0
+        if self.plain and self.model is not None and not self.plain_measured and self.explore_rate > 0:
+            self.explore_left = max(0, self.explore_target - known)
+        self.explore_credit = 0.0
+        self.explored = 0
         # test only: a fixed list of choices, taken in turn by each request ("0,6,0,3")
         self.force = list(force) if force else None
         # all rounds of this run on this GPU
@@ -117,6 +136,18 @@ class Controller:
         a = self.acceptance(request) if self.cost is not None else None
         if a is None:
             return self.default_k
+        if self.explore_left > 0:
+            # A request reaches a round boundary once per round: every default_k + 2 passes when
+            # it drafts, every pass after a direct step. With n requests that is the share of a
+            # forward pass this call stands for.
+            passes = 1 if getattr(request, "grass_explored_last", False) else self.default_k + 2
+            self.explore_credit = min(self.explore_credit + self.explore_rate * passes / max(n_active, 1), 2.0)
+            request.grass_explored_last = self.explore_credit >= 1.0
+            if request.grass_explored_last:
+                self.explore_credit -= 1.0
+                self.explore_left -= 1
+                self.explored += 1
+                return 0
         alone = n_active <= 1
         share = self.fixed / max(n_active, 1)
         if self.model is not None:
@@ -149,7 +180,7 @@ class Controller:
 
 def parse(text, spec_stride):
     """``"2-8"`` or ``"2-8+plain"``, optionally followed by ``,name=value`` settings (half_life, weight,
-    default_k, force=0/6/0/3). Returns keyword arguments for ``Controller``, or None for an empty text."""
+    default_k, explore_rate, explore_target, force=0/6/0/3). Returns keyword arguments for ``Controller``, or None for an empty text."""
     text = (text or "").strip()
     if not text:
         return None
@@ -161,8 +192,10 @@ def parse(text, spec_stride):
     out = dict(k_min=lo, k_max=hi, plain=plain)
     for part in parts[1:]:
         name, value = part.split("=")
-        if name in ("half_life", "weight"):
+        if name in ("half_life", "weight", "explore_rate"):
             out[name] = float(value)
+        elif name == "explore_target":
+            out[name] = int(value)
         elif name == "default_k":
             out[name] = int(value)
         elif name == "force":

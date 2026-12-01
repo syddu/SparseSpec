@@ -172,7 +172,9 @@ def test_shared_term_costs_match_the_rule_written_out():
         chosen = set()
         for _ in range(4000):
             plain = rnd.random() < 0.7
-            c = ad.Controller(8, k_min=2, plain=plain, cost=cost, min_budget=192, budget_ratio=0.05)
+            # explore_rate=0: the choice by cost alone (the direct steps taken to measure their cost
+            # are tested further down)
+            c = ad.Controller(8, k_min=2, plain=plain, cost=cost, min_budget=192, budget_ratio=0.05, explore_rate=0)
             r = Req()
             acc, rej = rnd.uniform(0, 400), rnd.uniform(0.01, 40)
             r.grass_acc, r.grass_rej = acc, rej
@@ -192,7 +194,7 @@ def test_unmeasured_direct_step_is_never_cheaper_than_a_measured_one():
         for ctx in (200, 2000, 8000):
             picks = []
             for measured in (True, False):
-                c = ad.Controller(8, plain=True, cost=dict(MODEL, plain_measured=measured))
+                c = ad.Controller(8, plain=True, cost=dict(MODEL, plain_measured=measured), explore_rate=0)
                 c.run_accepted, c.run_rejected = 930.0, 70.0
                 picks.append(c.choose(r, n, ctx))
             assert not (picks[1] == 0 and picks[0] != 0)
@@ -200,3 +202,90 @@ def test_unmeasured_direct_step_is_never_cheaper_than_a_measured_one():
     c = ad.Controller(8, plain=True, cost=MODEL)
     c.run_accepted, c.run_rejected = 930.0, 70.0
     assert c.choose(r, 1, 4000) == 0
+
+
+def drive(c, n, passes, ctx=3000):
+    """A plain model of the engine loop: n requests, each at a round boundary after k + 2 forward
+    passes of a round of k drafts (k + 1 alone) and after 1 pass of a direct step. Returns the
+    number of direct steps taken in each pass."""
+    reqs = [Req(i) for i in range(n)]
+    for r in reqs:
+        r.grass_acc, r.grass_rej = 93.0, 7.0
+    c.run_accepted, c.run_rejected = 930.0, 70.0
+    due = [i % 8 for i in range(n)]          # requests start their rounds spread over the passes
+    direct = []
+    for t in range(passes):
+        d = 0
+        for i, r in enumerate(reqs):
+            if due[i] > t:
+                continue
+            k = c.choose(r, n, ctx)
+            d += k == 0
+            due[i] = t + (1 if k == 0 else k + (1 if n == 1 else 2))
+        direct.append(d)
+    return direct
+
+
+@pytest.mark.parametrize("n", [1, 8, 16, 64, 128])
+def test_unmeasured_direct_step_is_measured_at_a_bounded_rate(n):
+    cost = dict(MODEL, plain_measured=False)
+    c = ad.Controller(8, plain=True, cost=cost, explore_target=600)
+    quiet = ad.Controller(8, plain=True, cost=cost, explore_rate=0)
+    wanted = sum(drive(quiet, n, 3000))      # direct steps the costs alone ask for (none while unmeasured)
+    assert wanted == 0
+    direct = drive(c, n, 3000)
+    assert c.explored == 600 and c.explore_left == 0
+    assert sum(direct) == 600                # exactly the target, then no more
+    last = max(t for t, d in enumerate(direct) if d)
+    # about half a direct step per forward pass while it lasts: 600 steps take about 1,200 passes
+    assert 900 <= last <= 1500, last
+    assert max(direct) <= 3                  # spread out, never the whole batch at once
+    assert c.chosen[0] == 600
+
+
+def test_measuring_steps_where_the_costs_ask_for_direct_steps_anyway():
+    # With 2 requests and a long context the direct step wins even at its upper bound, so the run
+    # contains direct steps without any help; the steps taken on purpose stay within their target.
+    cost = dict(MODEL, plain_measured=False)
+    c = ad.Controller(8, plain=True, cost=cost, explore_target=600)
+    direct = drive(c, 2, 3000)
+    assert c.explored <= 600 and sum(direct) >= 600
+
+
+def test_no_direct_steps_on_purpose_when_not_needed_or_not_allowed():
+    for kwargs, cost in (
+        (dict(plain=True), dict(MODEL, plain_measured=True)),          # already measured
+        (dict(plain=False), dict(MODEL, plain_measured=False)),        # direct decoding not allowed
+        (dict(plain=True), COST),                                      # costs in the old layout
+        (dict(plain=True), dict(MODEL, plain_measured=False, check={"direct_steps": 4000})),  # the file has them
+    ):
+        c = ad.Controller(8, cost=cost, **kwargs)
+        drive(c, 64, 400)
+        assert c.explored == 0, (kwargs, cost.get("plain_measured"))
+    # the steps a cost file already contains count towards the target
+    c = ad.Controller(8, plain=True, cost=dict(MODEL, plain_measured=False, check={"direct_steps": 3900}))
+    drive(c, 8, 2000)
+    assert c.explored == 100
+    # without any cost file nothing is known: draft 6 as S3R, no direct steps
+    c = ad.Controller(8, plain=True, cost=None)
+    assert sum(drive(c, 8, 400)) == 0 and c.chosen[6] > 0 and sum(c.chosen) == c.chosen[6]
+
+
+def test_after_the_measuring_steps_the_choice_is_the_one_by_cost():
+    cost = dict(MODEL, plain_measured=False)
+    c = ad.Controller(8, plain=True, cost=cost, explore_target=50)
+    drive(c, 8, 600)
+    assert c.explore_left == 0
+    quiet = ad.Controller(8, plain=True, cost=cost, explore_rate=0)
+    quiet.run_accepted, quiet.run_rejected = c.run_accepted, c.run_rejected
+    rnd = random.Random(3)
+    for _ in range(500):
+        r = Req()
+        r.grass_acc, r.grass_rej = rnd.uniform(0, 400), rnd.uniform(0.01, 40)
+        n, ctx = rnd.choice([1, 2, 8, 64]), rnd.choice([150, 2000, 8000])
+        assert c.choose(r, n, ctx) == quiet.choose(r, n, ctx)
+
+
+def test_parse_explore_settings():
+    assert ad.parse("2-8+plain,explore_rate=0.25,explore_target=1000", 8) == dict(
+        k_min=2, k_max=8, plain=True, explore_rate=0.25, explore_target=1000)
