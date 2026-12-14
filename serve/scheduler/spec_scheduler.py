@@ -1,4 +1,5 @@
 import array
+import os
 import logging
 import random
 from typing import List, Tuple, Type
@@ -11,6 +12,7 @@ from serve.model.model import KVPool, Transformer
 from serve.request.kv_cache_ptr.base import FullCachePtr
 from serve.request.request import Request
 from serve.sampling.rejection_sampler import RejectionSampler
+from serve.scheduler import adaptive_draft, draft_rule
 from serve.scheduler.scheduler import BaseScheduler
 from serve.utils import wandb_logger
 
@@ -44,6 +46,22 @@ class SpecScheduler(BaseScheduler):
         self.spec_stride = kwargs["spec_stride"]
         self.spec_cache_args = kwargs
 
+        # GRASS: draft length by the number of running requests (draft_rule.py); None keeps spec_stride
+        self.grass_draft_rule = draft_rule.parse(os.environ.get("GRASS_DRAFT_BY_ACTIVE", ""), self.spec_stride)
+        # GRASS (check runs only): keep the draft and the verified tokens of every round
+        self.grass_verify_log = os.environ.get("GRASS_TOKEN_MARGIN", "") == "1"
+        # GRASS: adaptive draft length per request and round, with direct decoding as an option
+        # (adaptive_draft.py); None keeps spec_stride
+        self.grass_adaptive = adaptive_draft.from_env(
+            self.spec_stride,
+            min_budget=kwargs.get("num_min_budget", 128),
+            budget_ratio=kwargs.get("budget_ratio", 0.05),
+        )
+        if self.grass_adaptive is not None and self.grass_draft_rule is not None:
+            raise ValueError("GRASS_ADAPTIVE_DRAFT and GRASS_DRAFT_BY_ACTIVE cannot both be set")
+        if self.grass_adaptive is not None and self._args["batch_policy"] not in ("greedy", "random", "naive"):
+            raise ValueError("GRASS_ADAPTIVE_DRAFT needs batch_policy greedy, random or naive")
+
         # init RejectionSampler
         assert self.spec_stride + 1 <= RejectionSampler.MAX_SPEC_LEN
         self.rejection_sampler = RejectionSampler()
@@ -59,13 +77,19 @@ class SpecScheduler(BaseScheduler):
         # Trying to permute the speculative steps
         # for unified batch scheudler
         if is_restore:
-            assert request.status != Request.ReqExecType.NORMAL
+            # GRASS: with adaptive draft length a request can be paused while it decodes directly
+            assert (
+                request.status != Request.ReqExecType.NORMAL
+                or self.grass_adaptive is not None
+            )
             assert request.initial_idx is not None
         else:
             assert request.initial_idx is None
             if self._args["batch_policy"] == "random":
                 request.cur_spec_idx = random.randint(0, self.spec_stride - 1)
-            elif self._args["batch_policy"] == "greedy":
+            elif self._args["batch_policy"] in ("greedy", "adaptive"):
+                # "adaptive" spreads new requests as greedy does; step_policy aligns them once the
+                # batch is small
                 _bucket_hist = np.zeros(self.spec_stride + 1, dtype=np.int32)
                 for _req in self.active_requests:
                     if _req.status is not Request.ReqExecType.NORMAL:
@@ -87,9 +111,47 @@ class SpecScheduler(BaseScheduler):
                 _max_idx = (np.argmax(_bucket_hist) + 1) % (self.spec_stride + 1)
                 assert _max_idx != self.spec_stride
                 request.cur_spec_idx = _max_idx
+            elif self._args["batch_policy"] == "step":
+                # GRASS: the index is set when the request starts its first cycle (step_policy.py)
+                request.cur_spec_idx = 0
             else:
                 raise ValueError(f"Unknown batch policy: {self._args['batch_policy']}")
             request.initial_idx = request.cur_spec_idx
+
+    def _grass_shorten_cycle(self, request: Request) -> None:
+        """GRASS: start the next cycle with fewer drafts when few requests run. The engine already runs
+        cycles shorter than ``spec_stride`` by starting them at a later index (it is how ``greedy``
+        spreads new requests over the phases); this sets that index for every new cycle."""
+        if self.grass_adaptive is not None:
+            self._grass_start_round(request)
+            return
+        if self.grass_draft_rule is None:
+            return
+        k = draft_rule.draft_length(self.grass_draft_rule, len(self.active_requests), self.spec_stride)
+        request.cur_spec_idx = request.initial_idx = self.spec_stride - k
+
+    def _grass_start_round(self, request: Request) -> int:
+        """GRASS adaptive draft length: ``request`` is at a round boundary (its last token is final and
+        not yet in the KV cache, or it is the placeholder of the token the running forward pass
+        generates). Choose the next round: k draft tokens (status DRAFT, the cycle starts at index
+        ``spec_stride - k``) or one step of direct decoding (status NORMAL; the same choice is made
+        again after that step). Returns k."""
+        k = self.grass_adaptive.choose(
+            request, len(self.active_requests), request.len_kv_cache
+        )
+        if k == 0:
+            request.status = Request.ReqExecType.NORMAL
+            request.cur_spec_idx = request.initial_idx = 0
+            request.grass_plain_steps += 1
+        else:
+            request.status = Request.ReqExecType.DRAFT
+            request.cur_spec_idx = request.initial_idx = self.spec_stride - k
+        return k
+
+    # GRASS: after direct decoding the draft reads the positions selected at the last verification
+    # plus the newest tokens. The newest part is capped so that many requests returning at once stay
+    # inside the draft buffer; the next verification selects afresh.
+    GRASS_MAX_RECENT_ON_RETURN = 1024
 
     def is_request_complete(self, request: Request, check_idx=-1) -> bool:
         # sanity-check
@@ -120,8 +182,13 @@ class SpecScheduler(BaseScheduler):
             ):
                 return True
             # Check for EOS token in last spec_stride+1 tokens
-            for i in range(self.spec_stride + 1, 0, -1):
+            # GRASS: one more with adaptive draft length. A round that follows a direct-decoding
+            # step starts before that step's token is known, so the token is looked at here.
+            _window = self.spec_stride + (2 if self.grass_adaptive is not None else 1)
+            for i in range(_window, 0, -1):
                 if len(request.token_ids) - request.len_input < i:
+                    if self.grass_adaptive is not None:
+                        continue  # GRASS: a short answer is still checked token by token
                     break
                 if request.token_ids[-i] in self.eos_token_id:
                     # clear tokens after the EOS token
@@ -283,6 +350,15 @@ class SpecScheduler(BaseScheduler):
         assert accepted_tokens > 0  # at least one bonus token
         assert num_retracted_kv_cache_tokens >= 0
 
+        if self.grass_verify_log:
+            request.grass_verify_log.append(
+                (
+                    getattr(self, "grass_iter", -1),
+                    len(request.token_ids) - spec_tokens_count - request.len_input,
+                    [int(t) for t in request.token_ids[-spec_tokens_count:]],
+                    [int(t) for t in output_token_ids],
+                )
+            )
         # maintain token-ids
         del request.token_ids[-spec_tokens_count:]
         request.token_ids.extend(output_token_ids)
@@ -292,6 +368,13 @@ class SpecScheduler(BaseScheduler):
         kwargs["num_accepted_tokens"] = accepted_tokens
         selected_indices_metadata = request.kv_cache_ptr.get_select_metadata(**kwargs)
         selected_indices_metadata["len_kv_indices"] = request.kv_cache_ptr.len_kv_cache
+
+        # GRASS: per-request record (plain appends, no GPU work)
+        request.grass_drafted.append(spec_tokens_count)
+        request.grass_accepted.append(accepted_tokens - 1)
+        request.grass_verify_iter.append(getattr(self, "grass_iter", -1))
+        if self.grass_adaptive is not None:
+            self.grass_adaptive.observe(request, spec_tokens_count, accepted_tokens - 1)
 
         # log Specgen metrics
         self.log_throughput_metrics(
@@ -541,21 +624,39 @@ class SpecScheduler(BaseScheduler):
                 # Only draft after fully prefilled
                 if request.prefilled:
                     assert request.len_draft_probs == 0
-                    request.status = Request.ReqExecType.DRAFT
+                    if self.grass_adaptive is None:
+                        request.status = Request.ReqExecType.DRAFT
+                    else:
+                        # GRASS: draft length of the round, or stay in direct decoding (NORMAL)
+                        self._grass_start_round(request)
 
-                    # Create speculative cache from current cache
-                    request.kv_cache_ptr, selected_indices_metadata = (
-                        self.spec_cache_class.from_kv_cache(
-                            request.kv_cache_ptr, **self.spec_cache_args
+                    if request.status != Request.ReqExecType.DRAFT:
+                        pass  # GRASS: one more step of direct decoding
+                    elif isinstance(request.kv_cache_ptr, self.spec_cache_class):
+                        # GRASS: back from direct decoding. The speculative cache was kept: its
+                        # selected positions are those of the last verification, and every token
+                        # appended since then counts as recent (allocate_tokens kept the count).
+                        _ptr = request.kv_cache_ptr
+                        _recent = _ptr.len_loading_indices - _ptr.len_selected_indices_gpu
+                        _ptr.len_loading_indices = _ptr.len_selected_indices_gpu + max(
+                            1, min(_recent, self.GRASS_MAX_RECENT_ON_RETURN)
                         )
-                    )
-                    selected_indices_metadata["idx"] = idx
-                    # assume normal directly go to draft. no previous stage
-                    selected_indices_metadata["prev_idx"] = -1 if self.async_on else idx
-                    selected_indices_metadata["len_kv_indices"] = (
-                        request.kv_cache_ptr.len_kv_cache
-                    )
-                    selected_indices_metadatas.append(selected_indices_metadata)
+                    else:
+                        # Create speculative cache from current cache
+                        request.kv_cache_ptr, selected_indices_metadata = (
+                            self.spec_cache_class.from_kv_cache(
+                                request.kv_cache_ptr, **self.spec_cache_args
+                            )
+                        )
+                        selected_indices_metadata["idx"] = idx
+                        # assume normal directly go to draft. no previous stage
+                        selected_indices_metadata["prev_idx"] = (
+                            -1 if self.async_on else idx
+                        )
+                        selected_indices_metadata["len_kv_indices"] = (
+                            request.kv_cache_ptr.len_kv_cache
+                        )
+                        selected_indices_metadatas.append(selected_indices_metadata)
             elif request.status == Request.ReqExecType.DRAFT:
                 request.cur_spec_idx += 1
                 assert request.cur_spec_idx <= self.spec_stride
@@ -580,10 +681,12 @@ class SpecScheduler(BaseScheduler):
                     # directly verify as synchronous CPU
                     request.len_draft_probs = 0  # update the length
                     request.status = Request.ReqExecType.DRAFT
+                    self._grass_shorten_cycle(request)
             elif request.status == Request.ReqExecType.STALL:
                 assert self.async_on == True
                 request.len_draft_probs = 0  # update the length
                 request.status = Request.ReqExecType.DRAFT
+                self._grass_shorten_cycle(request)
             else:
                 raise ValueError(f"Unknown request status: {request.status}")
         assert output_token_ids_host is None or cnt_verify_idx == len(

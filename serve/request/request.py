@@ -39,6 +39,21 @@ class Request:
         self.draft_probs = None
         self.len_draft_probs = 0  # 0-base
 
+        # GRASS: per-request speculation record, one entry per verified cycle
+        # (drafted tokens, accepted drafted tokens, scheduler iteration of the verify result).
+        # Filled by SpecScheduler.verify_outputs; read after the run, never by the scheduler.
+        self.grass_drafted = array.array("B")
+        self.grass_accepted = array.array("B")
+        self.grass_verify_iter = array.array("i")
+        self.grass_done_iter: Optional[int] = None
+        # GRASS adaptive draft length (scheduler/adaptive_draft.py): this request's decayed counts of
+        # accepted draft tokens and of rounds that ended with a rejection, and its direct-decoding steps
+        self.grass_acc = 0.0
+        self.grass_rej = 0.0
+        self.grass_plain_steps = 0
+        self.grass_margin = []  # GRASS_TOKEN_MARGIN=1: (output index, top logit, lead, id, id)
+        self.grass_verify_log = []  # GRASS_TOKEN_MARGIN=1: (iteration, output index, draft ids, verified ids)
+
     def attach_kv_pool(self, kv_pool: KVPool):
         """
         Init necessary metadata for this request.
